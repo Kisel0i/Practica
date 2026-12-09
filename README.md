@@ -30,7 +30,8 @@ Practica/
 │   ├── index.html          # тестовый стенд (не интерфейс продукта)
 │   ├── css/style.css
 │   ├── js/
-│   │   ├── app.js          # обвязка стенда: связывает медиа и сигнализацию
+│   │   ├── app.js          # стенд: кнопки и журнал
+│   │   ├── call-session.js # API сессии звонка для dev-1
 │   │   ├── media.js        # медиа-слой: доступ, треки, mute, очистка
 │   │   └── signaling.js    # адаптер Socket.IO под контракт dev-3
 │   └── vendor/
@@ -59,6 +60,57 @@ Practica/
   очистка `srcObject`, сброс кнопок и защита от повторного вызова.
 - При обрыве соединения (`connectionState === 'failed'`) завершает звонок
   и снимает занятость на сервере.
+- Отменяет готовность при выходе, завершении звонка и закрытии страницы.
+- Не запускает второй звонок: новый `call_start` во время разговора отклоняется.
+- Реагирует на отключение устройства: камера — переходит в режим без видео,
+  микрофон — завершает звонок.
+- Даёт dev-1 готовое API с состояниями и потоками, без привязки к разметке.
+
+## API модуля для dev-1
+
+`client/js/call-session.js` не трогает DOM. Интерфейс передаёт токен и
+колбэки, а модуль сообщает состояние.
+
+```js
+import { createCallSession } from './call-session.js';
+
+const call = createCallSession({
+  apiBase: 'http://localhost:5000',
+  token,
+  handlers: {
+    onState({ connected, inCall, activePeerId, muted, cameraOff, detail }),
+    onLocalStream(stream),       // показать себя; null — очистить
+    onRemoteStream(stream),      // показать собеседника; null — очистить
+    onPairStatus({ pairKey, readyCount, state }),
+    onUserStatus({ userId, status }),
+    onMuteChange(enabled),
+    onCameraChange(enabled),
+    onConnected(),               // WebRTC-соединение установлено
+    onCallEnded(reason),         // 'me' | 'peer' | 'disconnect' | 'no-media' | 'error'
+    onNotice(message),
+    onError({ code, message })
+  }
+});
+```
+
+Методы:
+
+| Метод | Что делает |
+|---|---|
+| `connect()` | подключает Socket.IO с токеном |
+| `setReady(targetId)` | отметить готовность к звонку |
+| `cancelReady(targetId)` | снять готовность |
+| `cancelAllReady()` | снять готовность со всех |
+| `hangup()` | завершить звонок, освободить ресурсы |
+| `logout()` | снять готовность, завершить звонок, отключить сокет |
+| `toggleMute()` | микрофон вкл/выкл |
+| `toggleCamera()` | камера вкл/выкл |
+| `getState()` | текущее состояние |
+| `fetchUsers()` | список пользователей (REST, с токеном) |
+| `hasVideo()` | есть ли видеотрек |
+
+Адрес сервера задаётся при создании (`apiBase`), в стенде его можно
+передать через `?api=http://адрес:5000`.
 
 ## Контракт с сервером dev-3
 
