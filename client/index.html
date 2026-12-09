@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>dev-2 — медиа-слой (тестовый стенд)</title>
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <h1>dev-2: медиа-слой</h1>
+  <p class="hint">Тестовый стенд для проверки связки с сервером dev-3. Интерфейс продукта делает dev-1.</p>
+
+  <section>
+    <h2>Вход</h2>
+    <div class="row">
+      <input id="username" type="text" placeholder="Логин" autocomplete="username">
+      <input id="password" type="password" placeholder="Пароль" autocomplete="current-password">
+      <button id="loginBtn" type="button">Войти / зарегистрироваться</button>
+    </div>
+    <p class="hint">Стенд сам регистрирует пользователя, если такого ещё нет.</p>
+  </section>
+
+  <section>
+    <h2>Звонок</h2>
+    <div class="row">
+      <input id="targetId" type="number" min="1" placeholder="ID собеседника">
+      <button id="readyBtn" type="button" data-ready="0">Готов к звонку</button>
+    </div>
+    <p id="status">Статус: ожидание</p>
+  </section>
+
+  <section class="videos">
+    <div>
+      <p>Вы</p>
+      <video id="localVideo" autoplay muted playsinline></video>
+    </div>
+    <div>
+      <p>Собеседник</p>
+      <video id="remoteVideo" autoplay playsinline></video>
+    </div>
+  </section>
+
+  <section>
+    <div class="row">
+      <button id="muteBtn" type="button" disabled>Мут</button>
+      <button id="cameraBtn" type="button" disabled>Выкл. видео</button>
+      <button id="hangupBtn" type="button" class="danger" disabled>Завершить</button>
+    </div>
+  </section>
+
+  <section>
+    <h2>Журнал</h2>
+    <div id="log" class="log"></div>
+  </section>
+
+  <script src="vendor/socket.io.min.js"></script>
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
