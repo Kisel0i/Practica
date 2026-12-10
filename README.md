@@ -48,7 +48,7 @@ Mute/Camera Off работают, после завершения треки `en
 client/
 ├── index.html, css/, js/app.js        # стенд парного звонка
 ├── group.html, js/group-*.js          # стенд группового звонка
-├── js/call-session.js                 # API для dev-1
+├── js/call-session.js                 # сессия парного звонка
 ├── js/media.js                        # камера, треки, mute, очистка
 ├── js/signaling.js                    # Socket.IO, парный контракт
 └── vendor/socket.io.min.js
@@ -56,45 +56,6 @@ client/
 
 Код dev-2 — в `client/`. Демо без сервера лежит отдельно
 (`Practica-demo-offline`) и в репозиторий не входит.
-
-## API для dev-1
-
-`client/js/call-session.js` не трогает DOM:
-
-```js
-const call = createCallSession({ apiBase, token, handlers: {
-  onState, onLocalStream, onRemoteStream, onPairStatus, onUserStatus,
-  onMuteChange, onCameraChange, onConnected, onCallEnded, onNotice, onError
-}});
-```
-
-Методы: `connect()`, `setReady(id)`, `cancelReady(id)`, `cancelAllReady()`,
-`hangup()`, `logout()`, `toggleMute()`, `toggleCamera()`, `getState()`,
-`fetchUsers()`, `hasVideo()`.
-
-Для группы — `createGroupSession({ apiBase, token, selfId, handlers })`
-с теми же действиями плюс `onRemoteStream(peerId, stream)`.
-
-## Контракт с dev-3
-
-Сокет с JWT: `io(url, { auth: { token } })`.
-
-| Событие | Направление | Данные |
-|---|---|---|
-| `toggle_ready` | клиент → сервер | `{ targetId, ready }` |
-| `pair_status` | сервер → клиент | `{ pairKey, readyCount }` |
-| `call_start` | сервер → клиент | `{ peerId, isCaller }` |
-| `signal` | клиент ↔ сервер | `{ targetId, data }` / `{ senderId, data }` |
-| `hangup` / `call_ended` | клиент → сервер / сервер → клиент | — |
-| `call_error`, `user_status` | сервер → клиент | текст / `{ userId, status }` |
-
-Внутри `signal`: `{ type: 'offer'|'answer', sdp }` и `{ type: 'ice', candidate }`.
-
-Групповые события (нужны от dev-3): `group_ready`, `group_status`,
-`group_call_start`, `group_signal`, `group_member_left`, `group_call_ended`,
-`group_error`. Максимум 4 человека, общая комната.
-
-STUN: `GET /api/rtc-config → { iceServers: [...] }`.
 
 ## Запуск
 
