@@ -99,6 +99,33 @@ video {
   object-fit: cover;
 }
 
+.video-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.tile {
+  min-width: 0;
+}
+
+.tile-name {
+  margin: 0 0 6px;
+  font-size: 14px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.badge {
+  display: inline-block;
+  padding: 6px 10px;
+  border-radius: 999px;
+  background: #eef2ff;
+  color: #3730a3;
+  font-size: 13px;
+}
+
 .log {
   max-height: 220px;
   overflow-y: auto;
@@ -108,7 +135,8 @@ video {
 }
 
 @media (max-width: 640px) {
-  .videos {
+  .videos,
+  .video-grid {
     grid-template-columns: 1fr;
   }
 }
