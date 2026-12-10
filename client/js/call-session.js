@@ -73,6 +73,22 @@ export function createCallSession({ apiBase, token, handlers = {} }) {
     call('onError', { code, message });
   }
 
+  // Звонок мог закончиться, пока мы ждали getUserMedia или конфиг STUN.
+  function callAlive(peerId, pc) {
+    return state.inCall &&
+      state.activePeerId === peerId &&
+      !!getLocalStream() &&
+      (!pc || getPeerConnection() === pc);
+  }
+
+  // Убираем то, что успели создать уже после завершения звонка.
+  function abortStart(peerId) {
+    if (state.inCall && state.activePeerId !== peerId) return;
+    const wasInCall = state.inCall;
+    clearMedia();
+    if (wasInCall) emitState('idle');
+  }
+
   // Следим за локальными треками: выдернули камеру или микрофон.
   function watchLocalTracks(stream) {
     trackUnsubscribers.forEach((off) => off());
@@ -192,6 +208,7 @@ export function createCallSession({ apiBase, token, handlers = {} }) {
 
   async function makeOffer(peerId) {
     const pc = await ensurePeer();
+    if (!callAlive(peerId, pc)) return;
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
     signaling.sendSignal(peerId, {
@@ -325,13 +342,23 @@ export function createCallSession({ apiBase, token, handlers = {} }) {
             return;
           }
 
+          if (!callAlive(data.peerId)) {
+            abortStart(data.peerId);
+            return;
+          }
+
           const pc = await ensurePeer();
+          if (!callAlive(data.peerId, pc)) {
+            abortStart(data.peerId);
+            return;
+          }
           attachLocalTracks(pc, getLocalStream());
 
           if (state.isCaller) {
             try {
               await makeOffer(data.peerId);
             } catch (err) {
+              if (!callAlive(data.peerId)) return;
               error('OfferError', 'Не удалось начать звонок: ' + err.message);
               hangup('error');
             }
@@ -351,6 +378,10 @@ export function createCallSession({ apiBase, token, handlers = {} }) {
               state.inCall = true;
               state.activePeerId = senderId;
               const pc = await ensurePeer();
+              if (!callAlive(senderId, pc)) {
+                abortStart(senderId);
+                return;
+              }
               attachLocalTracks(pc, getLocalStream());
               await handleOffer(senderId, data.sdp);
             } else if (data.type === 'answer') {
@@ -364,6 +395,7 @@ export function createCallSession({ apiBase, token, handlers = {} }) {
               }
             }
           } catch (err) {
+            if (!state.inCall) return;
             error('SignalError', 'Ошибка соединения: ' + err.message);
             hangup('error');
           }
