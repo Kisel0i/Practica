@@ -1,92 +1,140 @@
-const express = require('express');
+﻿const express = require('express');
 const http = require('http');
 const { Server } = require('socket.io');
 const cors = require('cors');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
+const sqlite3 = require('sqlite3').verbose();
+const fs = require('fs');
+const path = require('path');
 
 const app = express();
 const server = http.createServer(app);
-const io = new Server(server, {
-  cors: { origin: '*' }
-});
+const io = new Server(server, { cors: { origin: '*' } });
 
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: '10kb' }));
 
-const PORT = 5000;
-const JWT_SECRET = 'secret_key_123';
+const PORT = process.env.PORT || 5000;
+const JWT_SECRET = process.env.JWT_SECRET || 'secret_p2p_key_2026';
 
-// Конфиг STUN для напарника по WebRTC
-const rtcConfig = {
-  iceServers: [
+// база данных
+const dbPath = path.resolve(__dirname, 'database.sqlite');
+const db = new sqlite3.Database(dbPath);
+
+const schema = fs.readFileSync(path.resolve(__dirname, 'schema.sql'), 'utf8');
+db.exec(schema);
+
+// конфиг stun для фронта
+app.get('/api/rtc-config', (req, res) => {
+  const iceServers = [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' }
-  ]
-};
+  ];
 
-app.get('/api/rtc-config', (req, res) => {
-  res.json(rtcConfig);
+  if (process.env.TURN_URL) {
+    iceServers.push({
+      urls: process.env.TURN_URL,
+      username: process.env.TURN_USERNAME || '',
+      credential: process.env.TURN_PASSWORD || ''
+    });
+  }
+
+  res.json({ iceServers });
 });
 
-// Хранилище юзеров (пока в памяти)
-const users = [];
+// проверка токена
+function checkAuth(req, res, next) {
+  const header = req.headers['authorization'];
+  const token = header && header.split(' ')[1];
+  if (!token) return res.status(401).json({ message: 'Нет токена' });
 
-// Регистрация
+  jwt.verify(token, JWT_SECRET, (err, user) => {
+    if (err) return res.status(403).json({ message: 'Невалидный токен' });
+    req.user = user;
+    next();
+  });
+}
+
+// регистрация
 app.post('/api/register', async (req, res) => {
   const { username, password } = req.body;
 
   if (!username || !password) {
     return res.status(400).json({ message: 'Заполните все поля' });
   }
-
-  const exists = users.find(u => u.username === username);
-  if (exists) {
-    return res.status(400).json({ message: 'Такой пользователь уже есть' });
+  if (username.length < 3 || username.length > 30) {
+    return res.status(400).json({ message: 'Логин от 3 до 30 символов' });
+  }
+  if (password.length < 4) {
+    return res.status(400).json({ message: 'Пароль от 4 символов' });
   }
 
-  const hash = await bcrypt.hash(password, 10);
-  const newUser = { id: users.length + 1, username, password: hash };
-  users.push(newUser);
-
-  res.status(201).json({ message: 'Успешно' });
+  try {
+    const hash = await bcrypt.hash(password, 10);
+    db.run(
+      'INSERT INTO users (username, password_hash) VALUES (?, ?)',
+      [username.trim(), hash],
+      function (err) {
+        if (err) {
+          if (err.message.includes('UNIQUE')) {
+            return res.status(400).json({ message: 'Логин уже занят' });
+          }
+          return res.status(500).json({ message: 'Ошибка бд' });
+        }
+        res.status(201).json({ message: 'Ок' });
+      }
+    );
+  } catch {
+    res.status(500).json({ message: 'Ошибка сервера' });
+  }
 });
 
-// Логин
-app.post('/api/login', async (req, res) => {
+// логин
+app.post('/api/login', (req, res) => {
   const { username, password } = req.body;
-  const user = users.find(u => u.username === username);
-
-  if (!user || !(await bcrypt.compare(password, user.password))) {
-    return res.status(400).json({ message: 'Неверный логин или пароль' });
+  if (!username || !password) {
+    return res.status(400).json({ message: 'Заполните все поля' });
   }
 
-  const token = jwt.sign({ id: user.id, username: user.username }, JWT_SECRET, { expiresIn: '12h' });
-  res.json({ token, user: { id: user.id, username: user.username } });
+  db.get('SELECT * FROM users WHERE username = ?', [username.trim()], async (err, user) => {
+    if (err) return res.status(500).json({ message: 'Ошибка бд' });
+    if (!user || !(await bcrypt.compare(password, user.password_hash))) {
+      return res.status(400).json({ message: 'Неверные данные' });
+    }
+
+    const token = jwt.sign({ id: user.id, username: user.username }, JWT_SECRET, { expiresIn: '12h' });
+    res.json({ token, user: { id: user.id, username: user.username } });
+  });
 });
 
-// Список пользователей для фронта
-app.get('/api/users', (req, res) => {
-  const list = users.map(u => ({ id: u.id, username: u.username }));
-  res.json(list);
+// список пользователей кроме себя
+app.get('/api/users', checkAuth, (req, res) => {
+  db.all('SELECT id, username FROM users WHERE id != ?', [req.user.id], (err, rows) => {
+    if (err) return res.status(500).json({ message: 'Ошибка бд' });
+
+    const result = rows.map(u => ({
+      id: u.id,
+      username: u.username,
+      status: onlineUsers.has(u.id) ? 'online' : 'offline'
+    }));
+    res.json(result);
+  });
 });
 
-// СИГНАЛИНГ И ЗВОНКИ 
+// сокеты и звонки
+const onlineUsers = new Map();
+const readiness = new Map();
+const activeCalls = new Map();
 
-const onlineUsers = new Map(); // userId -> socketId
-const readiness = new Map();   // "1:2" -> Set(id1, id2)
-const activeCalls = new Map(); // userId -> peerId
+const makeKey = (a, b) => [a, b].sort((x, y) => x - y).join(':');
 
-// Собираем ключ пары (чтобы 1:2 и 2:1 был один и тот же ключ)
-const makePairKey = (a, b) => [a, b].sort((x, y) => x - y).join(':');
-
-// Проверяем токен при подключении сокета
 io.use((socket, next) => {
   const token = socket.handshake.auth?.token;
   if (!token) return next(new Error('Нет токена'));
 
   jwt.verify(token, JWT_SECRET, (err, decoded) => {
-    if (err) return next(new Error('Токен не подошел'));
+    if (err) return next(new Error('Невалидный токен'));
     socket.user = decoded;
     next();
   });
@@ -96,24 +144,28 @@ io.on('connection', (socket) => {
   const myId = socket.user.id;
   onlineUsers.set(myId, socket.id);
 
-  // Говорим всем, кто онлайн
   io.emit('user_status', { userId: myId, status: 'online' });
 
-  // Клик по кнопке "Готов к звонку"
+  // тогл готовности
   socket.on('toggle_ready', ({ targetId, ready }) => {
     targetId = Number(targetId);
 
     if (myId === targetId) return;
 
-    // Проверка, что никто из них не разговаривает прямо сейчас
+    // проверка что юзер онлайн
+    if (!onlineUsers.has(targetId)) {
+      return socket.emit('call_error', 'Пользователь не в сети');
+    }
+
+    // проверка на занятость
     if (activeCalls.has(myId)) {
-      return socket.emit('call_error', 'Вы уже в звонке');
+      return socket.emit('call_error', 'Вы уже находитесь в звонке');
     }
     if (activeCalls.has(targetId)) {
       return socket.emit('call_error', 'Собеседник сейчас занят');
     }
 
-    const key = makePairKey(myId, targetId);
+    const key = makeKey(myId, targetId);
     if (!readiness.has(key)) {
       readiness.set(key, new Set());
     }
@@ -125,56 +177,83 @@ io.on('connection', (socket) => {
       pair.delete(myId);
     }
 
-    // Шлем обоим статус пары
     const targetSocket = onlineUsers.get(targetId);
-    const state = { pairKey: key, readyCount: pair.size };
-    socket.emit('pair_status', state);
-    if (targetSocket) io.to(targetSocket).emit('pair_status', state);
+    let state = pair.size === 2 ? 'both_ready' : 'waiting';
 
-    // Если оба нажали "готов" — стартуем звонок
+    const payload = { pairKey: key, readyCount: pair.size, state };
+    socket.emit('pair_status', payload);
+    if (targetSocket) io.to(targetSocket).emit('pair_status', payload);
+
+    // если оба готовы
     if (pair.size === 2) {
       activeCalls.set(myId, targetId);
       activeCalls.set(targetId, myId);
       readiness.delete(key);
 
+      db.run(
+        'INSERT INTO call_logs (caller_id, receiver_id, status) VALUES (?, ?, ?)',
+        [myId, targetId, 'completed'],
+        function () {
+          socket.currentCallId = this?.lastID;
+          const tSock = io.sockets.sockets.get(targetSocket);
+          if (tSock) tSock.currentCallId = this?.lastID;
+        }
+      );
+
       socket.emit('call_start', { peerId: targetId, isCaller: true });
       if (targetSocket) {
         io.to(targetSocket).emit('call_start', { peerId: myId, isCaller: false });
       }
+
+      const inCall = { pairKey: key, readyCount: 2, state: 'in_call' };
+      socket.emit('pair_status', inCall);
+      if (targetSocket) io.to(targetSocket).emit('pair_status', inCall);
     }
   });
 
-  // Проброс WebRTC сигналов (SDP и ICE)
+  // webrtc сигналы
   socket.on('signal', ({ targetId, data }) => {
-    const targetSocket = onlineUsers.get(Number(targetId));
+    targetId = Number(targetId);
+    if (activeCalls.get(myId) !== targetId) return;
+
+    const targetSocket = onlineUsers.get(targetId);
     if (targetSocket) {
       io.to(targetSocket).emit('signal', { senderId: myId, data });
     }
   });
 
-  // Сброс звонка
-  const dropCall = () => {
+  // завершение звонка
+  const dropCall = (reason = 'Звонок завершен') => {
     if (!activeCalls.has(myId)) return;
 
     const peerId = activeCalls.get(myId);
     activeCalls.delete(myId);
     activeCalls.delete(peerId);
 
+    if (socket.currentCallId) {
+      db.run('UPDATE call_logs SET ended_at = CURRENT_TIMESTAMP WHERE id = ?', [socket.currentCallId]);
+    }
+
     const peerSocket = onlineUsers.get(peerId);
-    if (peerSocket) io.to(peerSocket).emit('call_ended');
-    socket.emit('call_ended');
+    if (peerSocket) io.to(peerSocket).emit('call_ended', { reason: 'Собеседник завершил звонок' });
+    socket.emit('call_ended', { reason });
   };
 
-  socket.on('hangup', dropCall);
+  socket.on('hangup', () => dropCall('Вы завершили звонок'));
 
-  // Отключение (закрыл вкладку, пропал интернет)
+  // отключение
   socket.on('disconnect', () => {
-    dropCall();
+    dropCall('Собеседник отключился');
 
-    // Чистим готовность
     for (const [key, set] of readiness.entries()) {
-      if (key.includes(String(myId))) {
+      const [a, b] = key.split(':').map(Number);
+      if (a === myId || b === myId) {
         set.delete(myId);
+        const otherId = a === myId ? b : a;
+        const otherSocket = onlineUsers.get(otherId);
+        if (otherSocket) {
+          io.to(otherSocket).emit('pair_status', { pairKey: key, readyCount: set.size, state: 'waiting' });
+        }
         if (set.size === 0) readiness.delete(key);
       }
     }
@@ -185,5 +264,5 @@ io.on('connection', (socket) => {
 });
 
 server.listen(PORT, () => {
-  console.log(`Сервер запущен на http://localhost:${PORT}`);
+  console.log(`сервер слушает порт ${PORT}`);
 });
