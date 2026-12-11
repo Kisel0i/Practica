@@ -6,7 +6,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 
-const CLIENT_DIR = path.join(__dirname, 'client');
+const CLIENT_DIR = path.join(__dirname, '..', 'client');
 const PORT = Number(process.env.STATIC_PORT || 8001);
 const HOST = process.env.STATIC_HOST || '127.0.0.1';
 

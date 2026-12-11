@@ -26,11 +26,9 @@
 ## Структура
 
 ```text
-package.json           # команды npm install / start / static
-static.js              # статика для client/ без зависимостей
-
 backend/
 ├── server.js          # REST API, Socket.IO, JWT, готовность, звонки
+├── static.js          # статика для client/ без зависимостей
 ├── schema.sql         # схема БД в 3НФ: users, call_logs
 └── package.json       # express, socket.io, sqlite3, bcryptjs, jsonwebtoken
 
@@ -45,11 +43,12 @@ client/
 
 ## Запуск
 
-Нужен только Node.js 20+. Все команды выполняются из корня репозитория.
+Нужен только Node.js 20+. Все команды выполняются из папки `backend`.
 
-1. Установить зависимости (пакеты бэкенда поставятся автоматически):
+1. Установить зависимости:
 
 ```bash
+cd backend
 npm install
 ```
 
@@ -62,7 +61,7 @@ npm start
 Сервер поднимется на `http://localhost:5000`. База `database.sqlite`
 создаётся автоматически из `schema.sql` при первом запуске.
 
-3. Во втором окне терминала запустить статику:
+3. Во втором окне терминала запустить статику (тоже из `backend`):
 
 ```bash
 npm run static
