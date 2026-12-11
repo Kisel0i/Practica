@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>dev-2 — групповой звонок (3–4 участника)</title>
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <h1>dev-2: групповой звонок</h1>
+  <p class="hint">Mesh-схема: каждый участник соединяется с каждым. До 4 человек. Это тестовый стенд, интерфейс продукта делает dev-1. Нужен сервер dev-3 с групповыми событиями.</p>
+
+  <section>
+    <h2>Вход</h2>
+    <div class="row">
+      <input id="username" type="text" placeholder="Логин" autocomplete="username">
+      <input id="password" type="password" placeholder="Пароль" autocomplete="current-password">
+      <button id="loginBtn" type="button">Войти / зарегистрироваться</button>
+    </div>
+    <p class="hint">Стенд сам регистрирует пользователя, если такого ещё нет.</p>
+  </section>
+
+  <section>
+    <h2>Комната</h2>
+    <div class="row">
+      <button id="readyBtn" type="button" disabled>Готов к звонку</button>
+      <span id="roomInfo" class="badge">0 / 4</span>
+    </div>
+    <p id="status">Статус: ожидание входа.</p>
+  </section>
+
+  <section>
+    <h2>Участники</h2>
+    <div id="videoGrid" class="video-grid">
+      <div class="tile" data-peer="local">
+        <p class="tile-name">Вы</p>
+        <video id="localVideo" autoplay muted playsinline></video>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <div class="row">
+      <button id="muteBtn" type="button" disabled>Мут</button>
+      <button id="cameraBtn" type="button" disabled>Выкл. видео</button>
+      <button id="leaveBtn" type="button" class="danger" disabled>Покинуть звонок</button>
+      <button id="logoutBtn" type="button" disabled>Выйти</button>
+    </div>
+  </section>
+
+  <section>
+    <h2>Журнал</h2>
+    <div id="log" class="log"></div>
+  </section>
+
+  <script src="vendor/socket.io.min.js"></script>
+  <script type="module" src="js/group-stand.js"></script>
+</body>
+</html>
