@@ -21,6 +21,7 @@ const JWT_SECRET = process.env.JWT_SECRET || 'secret_p2p_key_2026';
 // база данных
 const dbPath = path.resolve(__dirname, 'database.sqlite');
 const db = new sqlite3.Database(dbPath);
+db.run('PRAGMA foreign_keys = ON;');
 
 const schema = fs.readFileSync(path.resolve(__dirname, 'schema.sql'), 'utf8');
 db.exec(schema);
