@@ -7,6 +7,7 @@ const FALLBACK_RTC_CONFIG = {
 
 let localStream = null;
 let pc = null;
+let captureVersion = 0;
 
 // Забираем STUN у сервера, чтобы конфиг был один на команду.
 // Если сервер недоступен, остаётся запасной вариант.
@@ -36,6 +37,7 @@ function mediaErrorText(err) {
     case 'NotReadableError':
     case 'TrackStartError':
       return 'Камера или микрофон заняты другим приложением.';
+    case 'UnsupportedError':
     case 'SecurityError':
       return 'Доступ заблокирован. Откройте страницу через localhost или HTTPS.';
     default:
@@ -52,26 +54,29 @@ export async function startLocalStream() {
   }
 
   stopLocalStream();
+  const version = captureVersion;
+  let stream;
 
   try {
-    localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
   } catch (err) {
     const noCamera =
       err.name === 'NotFoundError' ||
       err.name === 'DevicesNotFoundError' ||
       err.name === 'OverconstrainedError';
 
-    if (!noCamera) throw err;
+    if (!noCamera || version !== captureVersion) throw err;
 
-    try {
-      localStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    } catch (audioErr) {
-      audioErr.message = mediaErrorText(audioErr);
-      throw audioErr;
-    }
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
   }
 
-  return localStream;
+  // Разрешение на камеру может прийти уже после выхода из звонка.
+  if (version !== captureVersion) {
+    stream.getTracks().forEach((track) => track.stop());
+    throw new DOMException('Звонок завершён', 'AbortError');
+  }
+  localStream = stream;
+  return stream;
 }
 
 export function getLocalStream() {
@@ -134,6 +139,7 @@ export function isVideoEnabled() {
 }
 
 export function stopLocalStream() {
+  captureVersion++;
   if (!localStream) return;
   localStream.getTracks().forEach((track) => track.stop());
   localStream = null;
@@ -158,4 +164,24 @@ export function cleanupMedia(players = {}) {
   });
 
   return hadSomething;
+}
+// Адаптер под единый интерфейс медиа-менеджера для сессии звонка
+export function createMediaManager() {
+  return {
+    async initLocalMedia() {
+      return await startLocalStream();
+    },
+    setAudioEnabled(enabled) {
+      return setAudioEnabled(enabled);
+    },
+    setVideoEnabled(enabled) {
+      return setVideoEnabled(enabled);
+    },
+    hasVideo() {
+      return hasLocalVideo();
+    },
+    stop(players = {}) {
+      return cleanupMedia(players);
+    }
+  };
 }

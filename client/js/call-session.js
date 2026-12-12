@@ -1,523 +1,200 @@
-// Модуль сессии звонка для dev-1.
-// Сам не трогает DOM: отдаёт состояние и потоки через колбэки.
-// Внутри использует медиа-слой (media.js) и адаптер сигнализации (signaling.js).
-
+// Контракт Socket.IO согласован с dev-3. Устройства и треки обслуживает модуль dev-2.
+import { createSignaling } from './signaling.js';
 import {
   loadRtcConfig,
   startLocalStream,
-  getLocalStream,
-  hasLocalVideo,
-  mediaErrorMessage,
   createPeerConnection,
-  getPeerConnection,
   attachLocalTracks,
   setAudioEnabled,
   setVideoEnabled,
-  isAudioEnabled,
-  isVideoEnabled,
-  cleanupMedia
+  mediaErrorMessage,
+  cleanupMedia,
 } from './media.js';
 
-import { createSignaling } from './signaling.js';
+export function createCallSession({ apiBase, token, handlers }) {
+  let link;
+  let active;
+  let connected = false;
+  let closed = false;
 
-const ICE_RESTART_DELAY = 3000;
-
-export function createCallSession({ apiBase, token, handlers = {} }) {
-  const call = (name, ...args) => {
-    const fn = handlers[name];
-    if (typeof fn === 'function') {
-      try {
-        fn(...args);
-      } catch (err) {
-        console.error('Ошибка обработчика ' + name + ':', err);
-      }
-    }
-  };
-
-  const state = {
-    connected: false,
-    inCall: false,
-    activePeerId: null,
-    readyTargets: new Set(),
-    muted: false,
-    cameraOff: false,
-    isCaller: false
-  };
-
-  let signaling = null;
-  let remoteStream = null;
-  let iceQueue = [];
-  let cleaningUp = false;
-  let loggedOut = false;
-  let iceRestartTimer = null;
-  let trackUnsubscribers = [];
-  let remoteUnsubscribers = [];
-  let endedLocally = false;
-
-  function emitState(detail = '') {
-    call('onState', {
-      connected: state.connected,
-      inCall: state.inCall,
-      activePeerId: state.activePeerId,
-      muted: state.muted,
-      cameraOff: state.cameraOff,
-      detail
-    });
+  function finish(reason, notifyServer = false) {
+    if (!active) return;
+    const call = active;
+    active = null;
+    clearTimeout(call.recoveryTimer);
+    clearTimeout(call.setupTimer);
+    if (notifyServer && connected) link.hangup();
+    cleanupMedia();
+    handlers.onLocalStream(null);
+    handlers.onRemoteStream(null);
+    handlers.onCallEnded(reason);
   }
 
-  function notice(message) {
-    call('onNotice', message);
+  function fail(call, message) {
+    if (active !== call) return;
+    finish('error', true);
+    handlers.onError('Звонок прерван', message);
   }
 
-  function error(code, message) {
-    call('onError', { code, message });
-  }
-
-  // Звонок мог закончиться, пока мы ждали getUserMedia или конфиг STUN.
-  function callAlive(peerId, pc) {
-    return state.inCall &&
-      state.activePeerId === peerId &&
-      !!getLocalStream() &&
-      (!pc || getPeerConnection() === pc);
-  }
-
-  // Убираем то, что успели создать уже после завершения звонка.
-  function abortStart(peerId) {
-    if (state.inCall && state.activePeerId !== peerId) return;
-    const wasInCall = state.inCall;
-    clearMedia();
-    if (wasInCall) emitState('idle');
-  }
-
-  // Следим за локальными треками: выдернули камеру или микрофон.
-  function watchLocalTracks(stream) {
-    trackUnsubscribers.forEach((off) => off());
-    trackUnsubscribers = [];
-
-    stream.getTracks().forEach((track) => {
-      const onEnded = () => {
-        if (cleaningUp) return;
-
-        if (track.kind === 'video') {
-          state.cameraOff = true;
-          call('onCameraChange', false);
-          notice('Камера отключена. Звонок продолжается без видео.');
-          emitState('video-ended');
-        } else {
-          notice('Микрофон отключён. Звонок завершён.');
-          hangup('Микрофон отключён.');
-        }
-      };
-
-      track.addEventListener('ended', onEnded);
-      trackUnsubscribers.push(() => track.removeEventListener('ended', onEnded));
-    });
-  }
-
-  function watchRemoteTracks(stream) {
-    remoteUnsubscribers.forEach((off) => off());
-    remoteUnsubscribers = [];
-
-    stream.getTracks().forEach((track) => {
-      const onEnded = () => {
-        if (cleaningUp) return;
-        if (stream.getTracks().every((t) => t.readyState === 'ended')) {
-          notice('Собеседник отключил камеру и микрофон.');
-        }
-      };
-      track.addEventListener('ended', onEnded);
-      remoteUnsubscribers.push(() => track.removeEventListener('ended', onEnded));
-    });
-  }
-
-  async function ensureMedia() {
-    if (getLocalStream()) return true;
-
+  async function prepare(call, caller) {
+    let stream;
     try {
-      const stream = await startLocalStream();
-      state.cameraOff = !hasLocalVideo();
-      watchLocalTracks(stream);
-      call('onLocalStream', stream);
-      call('onCameraChange', !state.cameraOff);
-      call('onMuteChange', true);
-      return true;
+      stream = await startLocalStream();
     } catch (err) {
-      const message = mediaErrorMessage(err);
-      error(err.name || 'MediaError', message);
-      return false;
-    }
-  }
-
-  async function ensurePeer() {
-    if (getPeerConnection()) return getPeerConnection();
-
-    const rtcConfig = await loadRtcConfig(apiBase);
-    const pc = createPeerConnection(rtcConfig);
-
-    pc.ontrack = (event) => {
-      remoteStream = event.streams[0];
-      watchRemoteTracks(remoteStream);
-      call('onRemoteStream', remoteStream);
-    };
-
-    pc.onicecandidate = (event) => {
-      if (!event.candidate || !state.activePeerId || !signaling) return;
-      signaling.sendSignal(state.activePeerId, {
-        type: 'ice',
-        candidate: event.candidate.toJSON()
-      });
-    };
-
-    pc.onconnectionstatechange = () => {
-      const status = pc.connectionState;
-      console.log('Состояние соединения:', status);
-
-      if (status === 'connected') {
-        clearTimeout(iceRestartTimer);
-        call('onConnected');
-        emitState('connected');
-      } else if (status === 'disconnected') {
-        notice('Соединение прервано, пробуем восстановить...');
-        clearTimeout(iceRestartTimer);
-        iceRestartTimer = setTimeout(() => {
-          if (pc.connectionState !== 'connected' && !cleaningUp) {
-            hangup('Соединение не восстановилось.');
-          }
-        }, ICE_RESTART_DELAY);
-      } else if (status === 'failed') {
-        hangup('Соединение потеряно.');
-      }
-    };
-
-    return pc;
-  }
-
-  async function flushIceQueue() {
-    const pc = getPeerConnection();
-    if (!pc || !pc.remoteDescription) return;
-
-    while (iceQueue.length) {
-      const candidate = iceQueue.shift();
-      try {
-        await pc.addIceCandidate(new RTCIceCandidate(candidate));
-      } catch (err) {
-        console.warn('ICE candidate error:', err);
-      }
-    }
-  }
-
-  async function makeOffer(peerId) {
-    const pc = await ensurePeer();
-    if (!callAlive(peerId, pc)) return;
-    const offer = await pc.createOffer();
-    await pc.setLocalDescription(offer);
-    signaling.sendSignal(peerId, {
-      type: 'offer',
-      sdp: pc.localDescription.toJSON()
-    });
-  }
-
-  async function handleOffer(senderId, sdp) {
-    if (state.activePeerId && state.activePeerId !== senderId) {
-      notice('Уже идёт звонок. Входящий вызов отклонён.');
-      signaling.hangup();
+      fail(call, mediaErrorMessage(err));
       return;
     }
-
-    const pc = await ensurePeer();
-    await pc.setRemoteDescription(new RTCSessionDescription(sdp));
-    await flushIceQueue();
-
-    const answer = await pc.createAnswer();
-    await pc.setLocalDescription(answer);
-    signaling.sendSignal(senderId, {
-      type: 'answer',
-      sdp: pc.localDescription.toJSON()
+    if (active !== call) return;
+    handlers.onLocalStream(stream);
+    stream
+      .getAudioTracks()[0]
+      ?.addEventListener('ended', () =>
+        fail(call, 'Микрофон отключён. Подключите устройство и повторите звонок.'),
+      );
+    stream.getVideoTracks()[0]?.addEventListener('ended', () => {
+      if (active === call) handlers.onLocalStream(stream);
     });
-  }
-
-  async function handleAnswer(sdp) {
-    const pc = getPeerConnection();
-    if (!pc) return;
-    await pc.setRemoteDescription(new RTCSessionDescription(sdp));
-    await flushIceQueue();
-  }
-
-  function clearMedia() {
-    if (cleaningUp) return;
-    cleaningUp = true;
-
-    clearTimeout(iceRestartTimer);
-    trackUnsubscribers.forEach((off) => off());
-    remoteUnsubscribers.forEach((off) => off());
-    trackUnsubscribers = [];
-    remoteUnsubscribers = [];
-
-    cleanupMedia({});
-    remoteStream = null;
-    iceQueue = [];
-    state.inCall = false;
-    state.activePeerId = null;
-    state.isCaller = false;
-    state.muted = false;
-    state.cameraOff = false;
-
-    call('onRemoteStream', null);
-    call('onLocalStream', null);
-    cleaningUp = false;
-  }
-
-  async function finishCall(reason) {
-    clearMedia();
-    emitState('ended');
-    call('onCallEnded', reason || 'ended');
-    call('onPairStatus', { pairKey: null, readyCount: 0, state: 'idle' });
-  }
-
-  function hangup(reason = 'me') {
-    const wasActive = state.inCall || getPeerConnection();
-    if (wasActive) endedLocally = true;
-    if (signaling) signaling.hangup();
-    if (wasActive) {
-      finishCall(reason);
-    } else {
-      clearMedia();
-      emitState('idle');
+    const config = await loadRtcConfig(apiBase);
+    if (active !== call) return;
+    const pc = createPeerConnection(config);
+    call.pc = pc;
+    attachLocalTracks(pc, stream);
+    pc.onicecandidate = ({ candidate }) => {
+      if (candidate && active === call) link.sendSignal(call.peerId, { type: 'ice', candidate });
+    };
+    pc.ontrack = ({ streams }) => {
+      if (active === call && streams[0]) handlers.onRemoteStream(streams[0]);
+    };
+    pc.onconnectionstatechange = () => {
+      if (active !== call) return;
+      clearTimeout(call.recoveryTimer);
+      if (pc.connectionState === 'connected') {
+        clearTimeout(call.setupTimer);
+        handlers.onConnected();
+      }
+      if (pc.connectionState === 'failed') fail(call, 'Связь потеряна. Попробуйте созвониться ещё раз.');
+      if (pc.connectionState === 'disconnected') {
+        call.recoveryTimer = setTimeout(() => fail(call, 'Связь с собеседником оборвалась.'), 3000);
+      }
+    };
+    if (caller) {
+      const offer = await pc.createOffer();
+      if (active !== call) return;
+      await pc.setLocalDescription(offer);
+      if (active === call) link.sendSignal(call.peerId, { type: 'offer', sdp: pc.localDescription });
     }
   }
 
-  function cancelAllReady() {
-    if (!signaling) return;
-    state.readyTargets.forEach((targetId) => {
-      signaling.setReady(targetId, false);
-    });
-    state.readyTargets.clear();
-    call('onPairStatus', { pairKey: null, readyCount: 0, state: 'idle' });
+  // SDP ждёт завершения запроса камеры. Ранний ICE ждёт удалённого SDP.
+  async function handleSignal(call, data) {
+    if (active !== call || !call.pc) return;
+    const pc = call.pc;
+    if (data.type === 'ice') {
+      if (!pc.remoteDescription) call.ice.push(data.candidate);
+      else await pc.addIceCandidate(data.candidate);
+      return;
+    }
+    if (!['offer', 'answer'].includes(data.type)) return;
+    await pc.setRemoteDescription(data.sdp);
+    for (const candidate of call.ice.splice(0)) {
+      if (active !== call) return;
+      await pc.addIceCandidate(candidate);
+    }
+    if (data.type === 'offer' && active === call) {
+      const answer = await pc.createAnswer();
+      if (active !== call) return;
+      await pc.setLocalDescription(answer);
+      if (active === call) link.sendSignal(call.peerId, { type: 'answer', sdp: pc.localDescription });
+    }
   }
 
   function connect() {
-    if (signaling) return;
-
-    loggedOut = false;
-    signaling = createSignaling({
+    link = createSignaling({
       url: apiBase,
       token,
       handlers: {
         onConnect() {
-          state.connected = true;
-          call('onConnected');
-          emitState('socket-connected');
-        },
-        onError(message) {
-          error('SocketError', message);
-        },
-        onUserStatus(data) {
-          call('onUserStatus', data);
-        },
-        onPairStatus(data) {
-          const pairState = data.readyCount >= 2 ? 'both_ready' : 'waiting';
-          call('onPairStatus', {
-            pairKey: data.pairKey,
-            readyCount: data.readyCount,
-            state: pairState
-          });
-        },
-        async onCallStart(data) {
-          endedLocally = false;
-
-          if (state.inCall) {
-            notice('Уже идёт звонок. Новый вызов отклонён.');
-            signaling.hangup();
-            return;
-          }
-
-          state.inCall = true;
-          state.activePeerId = data.peerId;
-          state.isCaller = !!data.isCaller;
-          emitState('call-start');
-
-          const ok = await ensureMedia();
-          if (!ok) {
-            hangup('no-media');
-            return;
-          }
-
-          if (!callAlive(data.peerId)) {
-            abortStart(data.peerId);
-            return;
-          }
-
-          const pc = await ensurePeer();
-          if (!callAlive(data.peerId, pc)) {
-            abortStart(data.peerId);
-            return;
-          }
-          attachLocalTracks(pc, getLocalStream());
-
-          if (state.isCaller) {
-            try {
-              await makeOffer(data.peerId);
-            } catch (err) {
-              if (!callAlive(data.peerId)) return;
-              error('OfferError', 'Не удалось начать звонок: ' + err.message);
-              hangup('error');
-            }
-          }
-        },
-        async onSignal({ senderId, data }) {
-          if (!data || !data.type) return;
-
-          try {
-            if (data.type === 'offer') {
-              const ok = await ensureMedia();
-              if (!ok) {
-                hangup('no-media');
-                return;
-              }
-
-              state.inCall = true;
-              state.activePeerId = senderId;
-              const pc = await ensurePeer();
-              if (!callAlive(senderId, pc)) {
-                abortStart(senderId);
-                return;
-              }
-              attachLocalTracks(pc, getLocalStream());
-              await handleOffer(senderId, data.sdp);
-            } else if (data.type === 'answer') {
-              await handleAnswer(data.sdp);
-            } else if (data.type === 'ice') {
-              const pc = getPeerConnection();
-              if (pc && pc.remoteDescription) {
-                await pc.addIceCandidate(new RTCIceCandidate(data.candidate));
-              } else {
-                iceQueue.push(data.candidate);
-              }
-            }
-          } catch (err) {
-            if (!state.inCall) return;
-            error('SignalError', 'Ошибка соединения: ' + err.message);
-            hangup('error');
-          }
-        },
-        onCallError(message) {
-          error('CallError', message);
-        },
-        onCallEnded() {
-          if (endedLocally) {
-            endedLocally = false;
-            return;
-          }
-          finishCall('peer');
+          connected = true;
+          handlers.onOnline(true);
         },
         onDisconnect(reason) {
-          state.connected = false;
-
-          if (state.inCall) {
-            finishCall('disconnect');
+          connected = false;
+          if (closed) return;
+          finish('disconnect');
+          handlers.onOnline(false);
+          if (reason === 'io server disconnect')
+            handlers.onAuthLost('Для этого аккаунта открыто другое подключение.');
+        },
+        onError(message) {
+          if (closed) return;
+          if (/токен/i.test(message)) handlers.onAuthLost('Сессия истекла. Войдите ещё раз.');
+          else handlers.onOnline(false);
+        },
+        onUserStatus: handlers.onUserStatus,
+        onPairStatus: handlers.onPairStatus,
+        onCallError: handlers.onCallError,
+        onCallEnded(reason) {
+          finish(reason === 'disconnect' ? 'disconnect' : 'peer');
+        },
+        onCallStart({ peerId, isCaller }) {
+          if (active || closed) return;
+          const call = { peerId: Number(peerId), pc: null, ice: [] };
+          active = call;
+          handlers.onCallStart(call.peerId);
+          call.setupTimer = setTimeout(
+            () => fail(call, 'Соединение не установлено. Проверьте разрешения устройств и сеть.'),
+            60000,
+          );
+          call.queue = prepare(call, isCaller).catch(() =>
+            fail(call, 'Не удалось настроить видеосоединение.'),
+          );
+        },
+        onSignal({ senderId, data }) {
+          const call = active;
+          if (!call || call.peerId !== Number(senderId) || !data) return;
+          if (data.type === 'chat') {
+            if (typeof data.text === 'string') handlers.onChatMessage(data);
           } else {
-            clearMedia();
-            emitState('socket-disconnected');
+            call.queue = call.queue
+              .then(() => handleSignal(call, data))
+              .catch(() => fail(call, 'Не удалось согласовать параметры видеозвонка.'));
           }
-
-          if (!loggedOut) {
-            notice('Соединение с сервером потеряно: ' + reason);
-          }
-        }
-      }
+        },
+      },
     });
-
-    emitState('created');
   }
-
-  function setReady(targetId) {
-    if (!signaling) {
-      error('NotConnected', 'Нет соединения с сервером.');
-      return false;
-    }
-    if (state.inCall) {
-      error('Busy', 'Нельзя отметить готовность во время звонка.');
-      return false;
-    }
-
-    const id = Number(targetId);
-    if (!id) {
-      error('BadTarget', 'Не указан собеседник.');
-      return false;
-    }
-
-    signaling.setReady(id, true);
-    state.readyTargets.add(id);
-    return true;
-  }
-
-  function cancelReady(targetId) {
-    if (!signaling) return false;
-    const id = Number(targetId);
-    signaling.setReady(id, false);
-    state.readyTargets.delete(id);
-    return true;
-  }
-
-  function toggleMute() {
-    if (!getLocalStream()) return false;
-    const next = !isAudioEnabled();
-    setAudioEnabled(next);
-    state.muted = !next;
-    call('onMuteChange', next);
-    return next;
-  }
-
-  function toggleCamera() {
-    if (!hasLocalVideo()) return false;
-    const next = !isVideoEnabled();
-    setVideoEnabled(next);
-    state.cameraOff = !next;
-    call('onCameraChange', next);
-    return next;
-  }
-
-  function logout() {
-    loggedOut = true;
-    cancelAllReady();
-    if (state.inCall) hangup('logout');
-    clearMedia();
-    if (signaling) {
-      signaling.disconnect();
-      signaling = null;
-    }
-    state.connected = false;
-    emitState('logged-out');
-  }
-
   async function fetchUsers() {
-    const res = await fetch(apiBase + '/api/users', {
-      headers: { Authorization: 'Bearer ' + token }
-    });
-    if (!res.ok) throw new Error('Не удалось загрузить список пользователей');
+    const res = await fetch(apiBase + '/api/users', { headers: { Authorization: 'Bearer ' + token } });
+    if (res.status === 401 || res.status === 403) {
+      if (!closed) handlers.onAuthLost('Сессия истекла. Войдите ещё раз.');
+      return [];
+    }
+    if (!res.ok) throw new Error('Не удалось получить список собеседников.');
     return res.json();
   }
-
   return {
     connect,
-    setReady,
-    cancelReady,
-    cancelAllReady,
-    hangup,
-    logout,
-    toggleMute,
-    toggleCamera,
     fetchUsers,
-    getState() {
-      return {
-        connected: state.connected,
-        inCall: state.inCall,
-        activePeerId: state.activePeerId,
-        muted: state.muted,
-        cameraOff: state.cameraOff,
-        readyTargets: [...state.readyTargets]
-      };
+    setReady(peerId, ready) {
+      if (!connected || active) return false;
+      link.setReady(peerId, ready);
+      return true;
     },
-    hasVideo: hasLocalVideo
+    setAudioEnabled,
+    setVideoEnabled,
+    sendChatMessage(data) {
+      if (!active || !connected) return false;
+      link.sendSignal(active.peerId, { ...data, type: 'chat' });
+      return true;
+    },
+    hangup() {
+      finish('me', true);
+    },
+    logout() {
+      closed = true;
+      finish('logout', true);
+      link?.disconnect();
+      connected = false;
+    },
   };
 }

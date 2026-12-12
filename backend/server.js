@@ -1,4 +1,4 @@
-﻿const express = require('express');
+const express = require('express');
 const http = require('http');
 const { Server } = require('socket.io');
 const cors = require('cors');
@@ -16,15 +16,16 @@ app.use(cors());
 app.use(express.json({ limit: '10kb' }));
 
 const PORT = process.env.PORT || 5000;
-const JWT_SECRET = process.env.JWT_SECRET || 'secret_p2p_key_2026';
+// Без настройки окружения ключ действует до перезапуска учебного сервера.
+const JWT_SECRET = process.env.JWT_SECRET || require('crypto').randomBytes(48).toString('hex');
 
 // база данных
 const dbPath = path.resolve(__dirname, 'database.sqlite');
 const db = new sqlite3.Database(dbPath);
-db.run('PRAGMA foreign_keys = ON;');
+
 
 const schema = fs.readFileSync(path.resolve(__dirname, 'schema.sql'), 'utf8');
-db.exec(schema);
+
 
 // конфиг stun для фронта
 app.get('/api/rtc-config', (req, res) => {
@@ -59,12 +60,12 @@ function checkAuth(req, res, next) {
 
 // регистрация
 app.post('/api/register', async (req, res) => {
-  const { username, password } = req.body;
+  const { username, password } = req.body || {};
 
-  if (!username || !password) {
+  if (typeof username !== 'string' || typeof password !== 'string' || !username.trim() || !password) {
     return res.status(400).json({ message: 'Заполните все поля' });
   }
-  if (username.length < 3 || username.length > 30) {
+  if (username.trim().length < 3 || username.trim().length > 30) {
     return res.status(400).json({ message: 'Логин от 3 до 30 символов' });
   }
   if (password.length < 4) {
@@ -83,6 +84,7 @@ app.post('/api/register', async (req, res) => {
           }
           return res.status(500).json({ message: 'Ошибка бд' });
         }
+        io.emit('user_status', { userId: this.lastID, status: 'offline' });
         res.status(201).json({ message: 'Ок' });
       }
     );
@@ -93,8 +95,8 @@ app.post('/api/register', async (req, res) => {
 
 // логин
 app.post('/api/login', (req, res) => {
-  const { username, password } = req.body;
-  if (!username || !password) {
+  const { username, password } = req.body || {};
+  if (typeof username !== 'string' || typeof password !== 'string' || !username.trim() || !password) {
     return res.status(400).json({ message: 'Заполните все поля' });
   }
 
@@ -141,15 +143,33 @@ io.use((socket, next) => {
   });
 });
 
+// Удаляем согласие всей пары, если участник вышел или уже начал другой звонок.
+function clearPairs(userId) {
+  for (const [key] of readiness) {
+    const ids = key.split(':').map(Number);
+    if (!ids.includes(userId)) continue;
+    readiness.delete(key);
+    for (const id of ids) {
+      const sessionId = onlineUsers.get(id);
+      if (sessionId) io.to(sessionId).emit('pair_status', { pairKey: key, readyCount: 0, readyIds: [], state: 'idle' });
+    }
+  }
+}
+
 io.on('connection', (socket) => {
   const myId = socket.user.id;
+  // Один активный сокет на аккаунт: прежняя вкладка получит явное завершение.
+  const previous = io.sockets.sockets.get(onlineUsers.get(myId));
+  if (previous) previous.disconnect(true);
   onlineUsers.set(myId, socket.id);
 
   io.emit('user_status', { userId: myId, status: 'online' });
 
   // тогл готовности
-  socket.on('toggle_ready', ({ targetId, ready }) => {
-    targetId = Number(targetId);
+  socket.on('toggle_ready', (payload) => {
+    const targetId = Number(payload?.targetId);
+    const ready = payload?.ready;
+    if (!Number.isSafeInteger(targetId) || typeof ready !== 'boolean') return;
 
     if (myId === targetId) return;
 
@@ -181,9 +201,10 @@ io.on('connection', (socket) => {
     const targetSocket = onlineUsers.get(targetId);
     let state = pair.size === 2 ? 'both_ready' : 'waiting';
 
-    const payload = { pairKey: key, readyCount: pair.size, state };
-    socket.emit('pair_status', payload);
-    if (targetSocket) io.to(targetSocket).emit('pair_status', payload);
+    const pairUpdate = { pairKey: key, readyCount: pair.size, readyIds: [...pair], state };
+    if (!pair.size) readiness.delete(key);
+    socket.emit('pair_status', pairUpdate);
+    if (targetSocket) io.to(targetSocket).emit('pair_status', pairUpdate);
 
     // если оба готовы
     if (pair.size === 2) {
@@ -191,13 +212,20 @@ io.on('connection', (socket) => {
       activeCalls.set(targetId, myId);
       readiness.delete(key);
 
+      clearPairs(myId);
+      clearPairs(targetId);
+      // Ссылка принадлежит этому звонку, даже если следующий начнётся до записи SQLite.
+      const log = { id: null, ended: false };
+      socket.callLog = log;
+      const peer = io.sockets.sockets.get(targetSocket);
+      if (peer) peer.callLog = log;
       db.run(
         'INSERT INTO call_logs (caller_id, receiver_id, status) VALUES (?, ?, ?)',
         [myId, targetId, 'completed'],
-        function () {
-          socket.currentCallId = this?.lastID;
-          const tSock = io.sockets.sockets.get(targetSocket);
-          if (tSock) tSock.currentCallId = this?.lastID;
+        function (err) {
+          if (err) return console.error('Ошибка записи звонка:', err.message);
+          log.id = this.lastID;
+          if (log.ended) db.run('UPDATE call_logs SET ended_at = CURRENT_TIMESTAMP WHERE id = ?', [log.id]);
         }
       );
 
@@ -213,8 +241,10 @@ io.on('connection', (socket) => {
   });
 
   // webrtc сигналы
-  socket.on('signal', ({ targetId, data }) => {
-    targetId = Number(targetId);
+  socket.on('signal', (payload) => {
+    const targetId = Number(payload?.targetId);
+    const data = payload?.data;
+    if (!Number.isSafeInteger(targetId) || !data) return;
     if (activeCalls.get(myId) !== targetId) return;
 
     const targetSocket = onlineUsers.get(targetId);
@@ -224,19 +254,21 @@ io.on('connection', (socket) => {
   });
 
   // завершение звонка
-  const dropCall = (reason = 'Звонок завершен') => {
+  const dropCall = (reason = 'Звонок завершен', kind = 'peer') => {
     if (!activeCalls.has(myId)) return;
 
     const peerId = activeCalls.get(myId);
     activeCalls.delete(myId);
     activeCalls.delete(peerId);
 
-    if (socket.currentCallId) {
-      db.run('UPDATE call_logs SET ended_at = CURRENT_TIMESTAMP WHERE id = ?', [socket.currentCallId]);
+    const log = socket.callLog;
+    socket.callLog = null;
+    if (log) {
+      log.ended = true;
+      if (log.id) db.run('UPDATE call_logs SET ended_at = CURRENT_TIMESTAMP WHERE id = ?', [log.id]);
     }
-
     const peerSocket = onlineUsers.get(peerId);
-    if (peerSocket) io.to(peerSocket).emit('call_ended', { reason: 'Собеседник завершил звонок' });
+    if (peerSocket) io.to(peerSocket).emit('call_ended', { reason, kind });
     socket.emit('call_ended', { reason });
   };
 
@@ -244,26 +276,15 @@ io.on('connection', (socket) => {
 
   // отключение
   socket.on('disconnect', () => {
-    dropCall('Собеседник отключился');
-
-    for (const [key, set] of readiness.entries()) {
-      const [a, b] = key.split(':').map(Number);
-      if (a === myId || b === myId) {
-        set.delete(myId);
-        const otherId = a === myId ? b : a;
-        const otherSocket = onlineUsers.get(otherId);
-        if (otherSocket) {
-          io.to(otherSocket).emit('pair_status', { pairKey: key, readyCount: set.size, state: 'waiting' });
-        }
-        if (set.size === 0) readiness.delete(key);
-      }
-    }
-
+    if (onlineUsers.get(myId) !== socket.id) return;
+    dropCall('Собеседник отключился', 'disconnect');
+    clearPairs(myId);
     onlineUsers.delete(myId);
     io.emit('user_status', { userId: myId, status: 'offline' });
   });
 });
 
-server.listen(PORT, () => {
-  console.log(`сервер слушает порт ${PORT}`);
+db.exec('PRAGMA foreign_keys = ON;\n' + schema, (err) => {
+  if (err) throw err;
+  server.listen(PORT, () => console.log(`Сервер слушает порт ${PORT}`));
 });
